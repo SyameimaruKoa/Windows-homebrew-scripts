@@ -75,7 +75,7 @@ if /i "%TARGET_VAL%"=="reset" (
     echo クロック制限を解除するぞ...
     nvidia-smi -rgc
     echo 解除完了じゃ！
-    pause
+    if "%~1"=="" pause
     goto :eof
 )
 
@@ -91,7 +91,7 @@ if %errorlevel% equ 0 (
     echo.
     echo 失敗したぞ。数値が間違っておらんか確認するのじゃ。
 )
-pause
+if "%~1"=="" pause
 goto :eof
 
 :eof
