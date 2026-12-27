@@ -1,12 +1,13 @@
 ﻿<#
 .SYNOPSIS
-    現在のWi-Fi接続情報を、コンパクトに定期表示します。
+    現在のWi-Fi接続情報を定期表示します。
 
 .DESCRIPTION
-    netsh wlan show interfaces の出力を解析し、SSID / BSSID / バンド /
-    チャネル / 無線の種類 / Rx・Txレート / 認証・暗号 / シグナルを
-    数行にまとめて更新表示します。コンソールのサイズは変更しません。
-    シグナルにはバー、履歴（スパークライン）、最小・最大・平均を付けます。
+    既定では netsh wlan show interfaces の全行をそのまま表示し、末尾に
+    シグナルのバー、履歴（スパークライン）、最小・最大・平均を付けます。
+    コンソールのサイズは変更しません。-Compact では SSID / BSSID / バンド /
+    チャネル / 無線の種類 / Rx・Txレート / 認証・暗号 / シグナルだけを
+    数行にまとめて表示します。
     Rssi が取れない環境では、シグナル%から換算した概算dBmを ~ 付きで表示します。
     終了は q / Esc / Ctrl+C です。
 
@@ -14,9 +15,11 @@
     更新間隔（秒）を指定します。既定値は1秒です。
     1〜3600の整数を指定できます。
 
+.PARAMETER Compact
+    要点だけを数行にまとめて表示します。
+
 .PARAMETER Raw
-    解析せず、netsh の生出力をそのまま表示します（従来表示）。
-    ただしコンソールのリサイズは行いません。
+    既定表示と同じです（互換用）。netsh の全行をそのまま表示します。
 
 .PARAMETER Once
     1回だけ表示して終了します。色や画面制御は使いません。
@@ -26,15 +29,15 @@
 
 .EXAMPLE
     .\WiFi_Get-Info.ps1
-    Wi-Fi情報をコンパクトに更新表示します。
+    netsh の全行とシグナル履歴を更新表示します。
 
 .EXAMPLE
     .\WiFi_Get-Info.ps1 -Interval 2
     2秒間隔で更新表示します。
 
 .EXAMPLE
-    .\WiFi_Get-Info.ps1 -Raw
-    netsh の生出力を更新表示します。
+    .\WiFi_Get-Info.ps1 -Compact
+    要点だけを数行で更新表示します。
 
 .EXAMPLE
     .\WiFi_Get-Info.ps1 -Once
@@ -47,7 +50,10 @@ param(
     [ValidateRange(1, 3600)]
     [int]$Interval = 1,
 
-    [Parameter(HelpMessage = "netsh の生出力を表示します。")]
+    [Parameter(HelpMessage = "要点だけを数行にまとめて表示します。")]
+    [switch]$Compact,
+
+    [Parameter(HelpMessage = "既定表示と同じです（互換用）。")]
     [switch]$Raw,
 
     [Parameter(HelpMessage = "1回だけ表示して終了します。")]
@@ -100,6 +106,10 @@ function Enable-Ansi {
 }
 
 function Get-ContentWidth {
+    param(
+        [int]$MaxWidth = 110
+    )
+
     $windowWidth = 80
     try {
         $windowWidth = [Console]::WindowWidth
@@ -111,7 +121,7 @@ function Get-ContentWidth {
         $windowWidth = 80
     }
     # 広いコンソールでも間延びしないよう上限を付け、狭ければ追従する
-    return [Math]::Max(40, [Math]::Min(72, $windowWidth - 1))
+    return [Math]::Max(40, [Math]::Min($MaxWidth, $windowWidth - 1))
 }
 
 function Get-DisplayWidth {
@@ -197,6 +207,42 @@ function Format-LineForWidth {
     return $result
 }
 
+function Split-LineForWidth {
+    param(
+        [string]$Text,
+        [int]$MaxWidth
+    )
+
+    $chunks = New-Object System.Collections.Generic.List[string]
+    $rest = $Text
+    while ((Get-DisplayWidth -Text $rest) -gt $MaxWidth) {
+        $currentWidth = 0
+        $cutIndex = 0
+        $enumerator = [System.Globalization.StringInfo]::GetTextElementEnumerator($rest)
+        while ($enumerator.MoveNext()) {
+            $element = [string]$enumerator.Current
+            $elementWidth = Get-DisplayWidth -Text $element
+            if (($currentWidth + $elementWidth) -gt $MaxWidth) {
+                break
+            }
+            $currentWidth += $elementWidth
+            $cutIndex += $element.Length
+        }
+        if ($cutIndex -lt 1) {
+            break
+        }
+        # 空白で折り返せるなら、MACアドレス等の途中で切らない
+        $spaceIndex = $rest.LastIndexOf(' ', $cutIndex - 1)
+        if ($spaceIndex -gt ($MaxWidth / 2)) {
+            $cutIndex = $spaceIndex
+        }
+        $chunks.Add($rest.Substring(0, $cutIndex))
+        $rest = '  ' + $rest.Substring($cutIndex).TrimStart()
+    }
+    $chunks.Add($rest)
+    return $chunks
+}
+
 function Get-WifiLines {
     if ($env:OS -eq 'Windows_NT') {
         # netshをUTF-8コードページ経由で実行して文字化けを回避
@@ -221,6 +267,8 @@ function ConvertFrom-NetshInterfaces {
         'State'                = 'State'
         'SSID'                 = 'SSID'
         'BSSID'                = 'BSSID'
+        'AP BSSID'             = 'BSSID'
+        'MLD AP BSSID'         = 'MldBssid'
         '無線の種類'           = 'Radio'
         'Radio type'           = 'Radio'
         '認証'                 = 'Auth'
@@ -334,6 +382,14 @@ function Format-InterfaceBlock {
         $lines.Add((New-FrameLine -Text "BSSID  $($bssidParts -join '  ')"))
     }
 
+    if (-not [string]::IsNullOrEmpty($Interface['MldBssid'])) {
+        $linkMatches = [regex]::Matches($Interface['MldBssid'], 'LinkID:\s*(\d+).*?AP:\s*([0-9A-Fa-f:]{17}).*?RSSI:\s*(-?\d+).*?Channel:\s*(\d+).*?Band:\s*([0-9.]+ GHz).*?BW:\s*(\d+)')
+        foreach ($linkMatch in $linkMatches) {
+            $linkText = "Link$($linkMatch.Groups[1].Value)  $($linkMatch.Groups[5].Value) ch $($linkMatch.Groups[4].Value) BW $($linkMatch.Groups[6].Value)  RSSI $($linkMatch.Groups[3].Value)  AP $($linkMatch.Groups[2].Value)"
+            $lines.Add((New-FrameLine -Text $linkText))
+        }
+    }
+
     $rateParts = @()
     if (-not [string]::IsNullOrEmpty($Interface['RxRate']) -or -not [string]::IsNullOrEmpty($Interface['TxRate'])) {
         $rateParts += "Rx $($Interface['RxRate']) / Tx $($Interface['TxRate']) Mbps"
@@ -352,53 +408,71 @@ function Format-InterfaceBlock {
         $lines.Add((New-FrameLine -Text "Rate   $($rateParts -join '   ')"))
     }
 
+    foreach ($line in (Get-SignalLines -Interface $Interface -Name $name -Ssid $ssid -Width $Width)) {
+        $lines.Add($line)
+    }
+
+    return $lines
+}
+
+function Get-SignalLines {
+    param(
+        [hashtable]$Interface,
+        [string]$Name,
+        [string]$Ssid,
+        [int]$Width
+    )
+
+    $lines = New-Object System.Collections.Generic.List[hashtable]
+
     $signal = $null
     if ($Interface['Signal'] -match '(\d+)') {
         $signal = [int]$Matches[1]
     }
-
-    if ($null -ne $signal) {
-        $historyKey = "$name|$ssid|$($Interface['BSSID'])"
-        if (-not $script:History.ContainsKey($historyKey)) {
-            $script:History[$historyKey] = New-Object System.Collections.Generic.List[int]
-        }
-        $history = $script:History[$historyKey]
-        $history.Add($signal)
-        while ($history.Count -gt 600) {
-            $history.RemoveAt(0)
-        }
-
-        $stats = $history | Measure-Object -Minimum -Maximum -Average
-        $barWidth = if ($Width -ge 60) { 20 } else { 10 }
-        $filled = [int][Math]::Round($barWidth * $signal / 100)
-        $bar = ('█' * $filled) + ('░' * ($barWidth - $filled))
-
-        if (-not [string]::IsNullOrEmpty($Interface['Rssi'])) {
-            $dbm = "$($Interface['Rssi']) dBm"
-        }
-        else {
-            # Microsoftの対応付け: 0% = -100 dBm, 100% = -50 dBm
-            $dbm = "~$([int][Math]::Round(-100 + $signal / 2)) dBm"
-        }
-
-        if ($Width -ge 60) {
-            $signalText = "Signal $bar $signal% ($dbm)  min $($stats.Minimum) max $($stats.Maximum) avg $([Math]::Round($stats.Average, 1))"
-        }
-        else {
-            $signalText = "Signal $bar $signal% ($dbm)  min$($stats.Minimum) max$($stats.Maximum)"
-        }
-        $lines.Add((New-FrameLine -Text $signalText -Color (Get-SignalColor -Signal $signal)))
-
-        $blocks = @('▁', '▂', '▃', '▄', '▅', '▆', '▇', '█')
-        $histWidth = [Math]::Max(10, $Width - 7)
-        $start = [Math]::Max(0, $history.Count - $histWidth)
-        $spark = ''
-        for ($i = $start; $i -lt $history.Count; $i++) {
-            $level = [int][Math]::Floor($history[$i] / 100 * 7.99)
-            $spark += $blocks[$level]
-        }
-        $lines.Add((New-FrameLine -Text "Hist   $spark" -Color '90'))
+    if ($null -eq $signal) {
+        return $lines
     }
+
+    $historyKey = "$Name|$Ssid|$($Interface['BSSID'])"
+    if (-not $script:History.ContainsKey($historyKey)) {
+        $script:History[$historyKey] = New-Object System.Collections.Generic.List[int]
+    }
+    $history = $script:History[$historyKey]
+    $history.Add($signal)
+    while ($history.Count -gt 600) {
+        $history.RemoveAt(0)
+    }
+
+    $stats = $history | Measure-Object -Minimum -Maximum -Average
+    $barWidth = if ($Width -ge 60) { 20 } else { 10 }
+    $filled = [int][Math]::Round($barWidth * $signal / 100)
+    $bar = ('█' * $filled) + ('░' * ($barWidth - $filled))
+
+    if (-not [string]::IsNullOrEmpty($Interface['Rssi'])) {
+        $dbm = "$($Interface['Rssi']) dBm"
+    }
+    else {
+        # Microsoftの対応付け: 0% = -100 dBm, 100% = -50 dBm
+        $dbm = "~$([int][Math]::Round(-100 + $signal / 2)) dBm"
+    }
+
+    if ($Width -ge 60) {
+        $signalText = "Signal $bar $signal% ($dbm)  min $($stats.Minimum) max $($stats.Maximum) avg $([Math]::Round($stats.Average, 1))"
+    }
+    else {
+        $signalText = "Signal $bar $signal% ($dbm)  min$($stats.Minimum) max$($stats.Maximum)"
+    }
+    $lines.Add((New-FrameLine -Text $signalText -Color (Get-SignalColor -Signal $signal)))
+
+    $blocks = @('▁', '▂', '▃', '▄', '▅', '▆', '▇', '█')
+    $histWidth = [Math]::Max(10, $Width - 7)
+    $start = [Math]::Max(0, $history.Count - $histWidth)
+    $spark = ''
+    for ($i = $start; $i -lt $history.Count; $i++) {
+        $level = [int][Math]::Floor($history[$i] / 100 * 7.99)
+        $spark += $blocks[$level]
+    }
+    $lines.Add((New-FrameLine -Text "Hist   $spark" -Color '90'))
 
     return $lines
 }
@@ -412,13 +486,33 @@ function Get-Frame {
     $timestamp = Get-Date -Format 'HH:mm:ss'
     $frame = New-Object System.Collections.Generic.List[hashtable]
 
-    if ($Raw) {
+    if (-not $Compact) {
         $frame.Add((New-FrameLine -Text "Wi-Fi $timestamp  every ${Interval}s  [q] quit" -Color '36'))
         foreach ($line in $wifiLines) {
-            $frame.Add((New-FrameLine -Text $line.TrimEnd()))
+            if ([string]::IsNullOrWhiteSpace($line)) {
+                continue
+            }
+            # 共通の字下げだけ外し、中身と相対的な字下げはそのまま残す
+            $text = $line.TrimEnd()
+            if ($text.StartsWith('    ')) {
+                $text = $text.Substring(4)
+            }
+            foreach ($chunk in (Split-LineForWidth -Text $text -MaxWidth $Width)) {
+                $frame.Add((New-FrameLine -Text $chunk))
+            }
         }
-        while ($frame.Count -gt 1 -and [string]::IsNullOrWhiteSpace($frame[$frame.Count - 1].Text)) {
-            $frame.RemoveAt($frame.Count - 1)
+        $interfaces = ConvertFrom-NetshInterfaces -Lines $wifiLines
+        foreach ($interface in $interfaces) {
+            if ($interface['Signal'] -match '\d+') {
+                $name = $interface['Name']
+                if ([string]::IsNullOrEmpty($name)) {
+                    $name = 'Wi-Fi'
+                }
+                foreach ($line in (Get-SignalLines -Interface $interface -Name $name -Ssid $interface['SSID'] -Width $Width)) {
+                    $frame.Add($line)
+                }
+                break
+            }
         }
         return $frame
     }
@@ -509,10 +603,31 @@ function Test-QuitKey {
     return $false
 }
 
+$script:MaxContentWidth = if ($Compact) { 72 } else { 110 }
+
+$previousOutputEncoding = $null
+try {
+    $previousOutputEncoding = [Console]::OutputEncoding
+    [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+}
+catch {
+}
+
 if ($Once) {
-    $width = Get-ContentWidth
-    foreach ($line in (Get-Frame -Width $width)) {
-        Write-Host $line.Text
+    try {
+        $width = Get-ContentWidth -MaxWidth $script:MaxContentWidth
+        foreach ($line in (Get-Frame -Width $width)) {
+            Write-Host $line.Text
+        }
+    }
+    finally {
+        try {
+            if ($null -ne $previousOutputEncoding) {
+                [Console]::OutputEncoding = $previousOutputEncoding
+            }
+        }
+        catch {
+        }
     }
     exit
 }
@@ -537,7 +652,7 @@ try {
     }
 
     while ($true) {
-        $width = Get-ContentWidth
+        $width = Get-ContentWidth -MaxWidth $script:MaxContentWidth
         Write-Frame -Frame (Get-Frame -Width $width) -Width $width
 
         $deadline = (Get-Date).AddSeconds($Interval)
@@ -561,6 +676,13 @@ finally {
     try {
         if (-not [Console]::IsInputRedirected) {
             [Console]::TreatControlCAsInput = $previousTreatControlC
+        }
+    }
+    catch {
+    }
+    try {
+        if ($null -ne $previousOutputEncoding) {
+            [Console]::OutputEncoding = $previousOutputEncoding
         }
     }
     catch {
