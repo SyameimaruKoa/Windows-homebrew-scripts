@@ -1,39 +1,63 @@
-﻿#region ヘルプ
-<#
+﻿<#
 .SYNOPSIS
-    現在のWi-Fi接続情報を定期表示します。（残像除去版）
+    現在のWi-Fi接続情報を、コンパクトに定期表示します。
 
 .DESCRIPTION
-    netsh wlan show interfaces コマンドの出力を指定間隔で更新し続けます。
-    ちらつき対策として画面クリア連打は行わず、カーソル制御で上書き表示します。
-    また、各行をウィンドウ幅まで空白で埋めることで残像を防ぎます。
+    netsh wlan show interfaces の出力を解析し、SSID / BSSID / バンド /
+    チャネル / 無線の種類 / Rx・Txレート / 認証・暗号 / シグナルを
+    数行にまとめて更新表示します。コンソールのサイズは変更しません。
+    シグナルにはバー、履歴（スパークライン）、最小・最大・平均を付けます。
+    Rssi が取れない環境では、シグナル%から換算した概算dBmを ~ 付きで表示します。
+    終了は q / Esc / Ctrl+C です。
 
 .PARAMETER Interval
     更新間隔（秒）を指定します。既定値は1秒です。
     1〜3600の整数を指定できます。
+
+.PARAMETER Raw
+    解析せず、netsh の生出力をそのまま表示します（従来表示）。
+    ただしコンソールのリサイズは行いません。
+
+.PARAMETER Once
+    1回だけ表示して終了します。色や画面制御は使いません。
 
 .PARAMETER Help
     このヘルプを表示します。
 
 .EXAMPLE
     .\WiFi_Get-Info.ps1
-    Wi-Fi情報の表示を開始します。
+    Wi-Fi情報をコンパクトに更新表示します。
 
 .EXAMPLE
     .\WiFi_Get-Info.ps1 -Interval 2
-    2秒間隔でWi-Fi情報を更新表示します。
-#>
-#endregion
+    2秒間隔で更新表示します。
 
+.EXAMPLE
+    .\WiFi_Get-Info.ps1 -Raw
+    netsh の生出力を更新表示します。
+
+.EXAMPLE
+    .\WiFi_Get-Info.ps1 -Once
+    現在のWi-Fi情報を1回だけ表示します。
+#>
+
+#region パラメータ
 param(
     [Parameter(HelpMessage = "更新間隔を秒単位で指定します（デフォルト: 1）")]
     [ValidateRange(1, 3600)]
     [int]$Interval = 1,
 
+    [Parameter(HelpMessage = "netsh の生出力を表示します。")]
+    [switch]$Raw,
+
+    [Parameter(HelpMessage = "1回だけ表示して終了します。")]
+    [switch]$Once,
+
     [Parameter(HelpMessage = "ヘルプを表示します。")]
     [Alias('h')]
     [switch]$Help
 )
+#endregion
 
 # --help 指定にも対応
 if ($args -contains '--help') {
@@ -45,34 +69,50 @@ if ($Help) {
     exit
 }
 
-# --- ウィンドウサイズの最適化 ---
-try {
-    $targetWidth = 135
-    $targetHeight = 40
+$script:Esc = [string][char]27
+$script:UseAnsi = $false
+$script:History = @{}
+$script:PreviousFrameLineCount = 0
 
-    $rawUI = $Host.UI.RawUI
-    $bufSize = $rawUI.BufferSize
-    $winSize = $rawUI.WindowSize
-
-    if ($bufSize.Width -lt $targetWidth) { $bufSize.Width = $targetWidth }
-    if ($bufSize.Height -lt 3000) { $bufSize.Height = 3000 }
-    $rawUI.BufferSize = $bufSize
-
-    $winSize.Width = $targetWidth
-    if ($winSize.Height -lt $targetHeight) { $winSize.Height = $targetHeight }
-    $rawUI.WindowSize = $winSize
+function Enable-Ansi {
+    if ($env:OS -ne 'Windows_NT') {
+        return $true
+    }
+    try {
+        if (-not ('WifiInfo.Native' -as [type])) {
+            Add-Type -Namespace WifiInfo -Name Native -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern System.IntPtr GetStdHandle(int nStdHandle);
+[DllImport("kernel32.dll")] public static extern bool GetConsoleMode(System.IntPtr hConsoleHandle, out uint lpMode);
+[DllImport("kernel32.dll")] public static extern bool SetConsoleMode(System.IntPtr hConsoleHandle, uint dwMode);
+'@
+        }
+        $handle = [WifiInfo.Native]::GetStdHandle(-11)
+        $mode = [uint32]0
+        if (-not [WifiInfo.Native]::GetConsoleMode($handle, [ref]$mode)) {
+            return $false
+        }
+        # ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+        return [WifiInfo.Native]::SetConsoleMode($handle, $mode -bor 0x0004)
+    }
+    catch {
+        return $false
+    }
 }
-catch {
-    Write-Host "画面サイズの変更に失敗しましたが、処理は続行します。" -ForegroundColor Yellow
-}
 
-Write-Host "------------------------------------------------------------" -ForegroundColor Cyan
-Write-Host "Wi-Fi情報を $($Interval) 秒おきに更新表示します。" -ForegroundColor Cyan
-Write-Host "残像対策のため、カーソル制御と行末パディングで描画します。" -ForegroundColor Cyan
-Write-Host "終了するには Ctrl+C を押してください。" -ForegroundColor Cyan
-Write-Host "------------------------------------------------------------" -ForegroundColor Cyan
-Start-Sleep -Seconds 2
-Clear-Host
+function Get-ContentWidth {
+    $windowWidth = 80
+    try {
+        $windowWidth = [Console]::WindowWidth
+    }
+    catch {
+        $windowWidth = 80
+    }
+    if ($windowWidth -lt 20) {
+        $windowWidth = 80
+    }
+    # 広いコンソールでも間延びしないよう上限を付け、狭ければ追従する
+    return [Math]::Max(40, [Math]::Min(72, $windowWidth - 1))
+}
 
 function Get-DisplayWidth {
     param(
@@ -157,110 +197,373 @@ function Format-LineForWidth {
     return $result
 }
 
-function Ensure-WindowSizeForFrame {
-    param(
-        [string[]]$Lines,
-        [int]$MinimumHeight = 20,
-        [int]$MinimumWidth = 100
-    )
-
-    try {
-        $rawUI = $Host.UI.RawUI
-        $maxWindow = $rawUI.MaxPhysicalWindowSize
-        if ($maxWindow.Width -lt 1 -or $maxWindow.Height -lt 1) {
-            $maxWindow = $rawUI.MaxWindowSize
-        }
-
-        $requiredWidth = $MinimumWidth
-        foreach ($line in $Lines) {
-            $lineWidth = Get-DisplayWidth -Text ([string]$line)
-            if ($lineWidth -gt $requiredWidth) {
-                $requiredWidth = $lineWidth
-            }
-        }
-
-        # 端での自動改行を避けるために少し余白を持たせる
-        $requiredWidth += 8
-        $requiredWidth = [Math]::Min($requiredWidth, $maxWindow.Width)
-        $requiredWidth = [Math]::Max(20, $requiredWidth)
-
-        $requiredHeight = [Math]::Max($MinimumHeight, $Lines.Count + 2)
-        $requiredHeight = [Math]::Min($requiredHeight, $maxWindow.Height)
-        $requiredHeight = [Math]::Max(5, $requiredHeight)
-
-        $bufferSize = $rawUI.BufferSize
-        $windowSize = $rawUI.WindowSize
-
-        # 幅を縮める必要がある場合は Window -> Buffer の順で適用
-        if ($windowSize.Width -gt $requiredWidth) {
-            $windowSize.Width = $requiredWidth
-            $rawUI.WindowSize = $windowSize
-        }
-
-        if ($bufferSize.Width -ne $requiredWidth) {
-            $bufferSize.Width = [Math]::Max($requiredWidth, $rawUI.WindowSize.Width)
-        }
-
-        $targetBufferHeight = [Math]::Max($requiredHeight + 10, 300)
-        if ($bufferSize.Height -lt $targetBufferHeight) {
-            $bufferSize.Height = $targetBufferHeight
-        }
-
-        $rawUI.BufferSize = $bufferSize
-
-        $windowSize = $rawUI.WindowSize
-        if ($windowSize.Width -ne $requiredWidth) {
-            $windowSize.Width = $requiredWidth
-        }
-        if ($windowSize.Height -ne $requiredHeight) {
-            $windowSize.Height = $requiredHeight
-        }
-
-        $rawUI.WindowSize = $windowSize
+function Get-WifiLines {
+    if ($env:OS -eq 'Windows_NT') {
+        # netshをUTF-8コードページ経由で実行して文字化けを回避
+        $lines = cmd /d /c "chcp 65001>nul & netsh wlan show interfaces" 2>&1
     }
-    catch {
-        # リサイズ不可環境（例: 一部ターミナル）でも表示処理は継続
+    else {
+        $lines = netsh wlan show interfaces 2>&1
     }
+    return @($lines | ForEach-Object { [string]$_ })
 }
 
-# --- Wi-Fi情報表示ループ（ちらつき対策・残像除去版）---
-$previousBodyLineCount = 0
-while ($true) {
-    $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
-    $headerTitle = "[$timestamp] Wi-Fi Interface Status (Clean View)"
+function ConvertFrom-NetshInterfaces {
+    param(
+        [string[]]$Lines
+    )
 
-    # netshをUTF-8コードページ経由で実行して文字化けを回避
-    $wifiLines = cmd /d /c "chcp 65001>nul & netsh wlan show interfaces" 2>&1
-    $currentBodyLineCount = $wifiLines.Count
-
-    $cleanupLines = [Math]::Max(5, $previousBodyLineCount - $currentBodyLineCount)
-    $previewLines = @($headerTitle, ("=" * 40)) + @($wifiLines | ForEach-Object { [string]$_ }) + @(("=" * 40))
-
-    Ensure-WindowSizeForFrame -Lines $previewLines -MinimumHeight ($previewLines.Count + $cleanupLines + 2) -MinimumWidth 100
-
-    $currentWidth = [Math]::Max(20, $Host.UI.RawUI.WindowSize.Width - 6)
-    $Host.UI.RawUI.CursorPosition = New-Object System.Management.Automation.Host.Coordinates(0, 0)
-
-    $frameLines = New-Object System.Collections.Generic.List[string]
-    $frameLines.Add((Format-LineForWidth -Text $headerTitle -MaxWidth $currentWidth))
-    $frameLines.Add((Format-LineForWidth -Text ("=" * 40) -MaxWidth $currentWidth))
-
-    foreach ($line in $wifiLines) {
-        $text = [string]$line
-        $text = Format-LineForWidth -Text $text -MaxWidth $currentWidth
-        $frameLines.Add($text)
+    # 日本語 / 英語ラベルを同じキーへ寄せる
+    $labelMap = @{
+        '名前'                 = 'Name'
+        'Name'                 = 'Name'
+        '状態'                 = 'State'
+        'State'                = 'State'
+        'SSID'                 = 'SSID'
+        'BSSID'                = 'BSSID'
+        '無線の種類'           = 'Radio'
+        'Radio type'           = 'Radio'
+        '認証'                 = 'Auth'
+        'Authentication'       = 'Auth'
+        '暗号'                 = 'Cipher'
+        'Cipher'               = 'Cipher'
+        'バンド'               = 'Band'
+        'Band'                 = 'Band'
+        'チャネル'             = 'Channel'
+        'Channel'              = 'Channel'
+        '受信速度 (Mbps)'      = 'RxRate'
+        'Receive rate (Mbps)'  = 'RxRate'
+        '送信速度 (Mbps)'      = 'TxRate'
+        'Transmit rate (Mbps)' = 'TxRate'
+        'シグナル'             = 'Signal'
+        'Signal'               = 'Signal'
+        'Rssi'                 = 'Rssi'
+        'プロファイル'         = 'Profile'
+        'Profile'              = 'Profile'
     }
 
-    $frameLines.Add((Format-LineForWidth -Text ("=" * 40) -MaxWidth $currentWidth))
+    $interfaces = New-Object System.Collections.Generic.List[hashtable]
+    $current = $null
 
-    # 前回より行数が減った場合だけ余剰行を確実に消去
-    for ($i = 0; $i -lt $cleanupLines; $i++) {
-        $frameLines.Add((" " * $currentWidth))
+    foreach ($line in $Lines) {
+        if ($line -notmatch '^\s*(.+?)\s*:\s?(.*)$') {
+            continue
+        }
+        $label = $Matches[1].Trim()
+        $value = $Matches[2].Trim()
+        if (-not $labelMap.ContainsKey($label)) {
+            continue
+        }
+        $key = $labelMap[$label]
+
+        if ($key -eq 'Name') {
+            $current = @{}
+            $interfaces.Add($current)
+        }
+        if ($null -eq $current) {
+            $current = @{}
+            $interfaces.Add($current)
+        }
+        $current[$key] = $value
     }
 
-    Write-Host ($frameLines -join [Environment]::NewLine)
+    return $interfaces
+}
 
-    $previousBodyLineCount = $currentBodyLineCount
+function New-FrameLine {
+    param(
+        [string]$Text,
+        [string]$Color = ''
+    )
+    return @{ Text = $Text; Color = $Color }
+}
 
-    Start-Sleep -Seconds $Interval
+function Get-SignalColor {
+    param(
+        [int]$Signal
+    )
+    if ($Signal -ge 70) {
+        return '32'
+    }
+    if ($Signal -ge 50) {
+        return '33'
+    }
+    return '31'
+}
+
+function Format-InterfaceBlock {
+    param(
+        [hashtable]$Interface,
+        [int]$Width
+    )
+
+    $lines = New-Object System.Collections.Generic.List[hashtable]
+
+    $name = $Interface['Name']
+    if ([string]::IsNullOrEmpty($name)) {
+        $name = 'Wi-Fi'
+    }
+    $state = $Interface['State']
+    $ssid = $Interface['SSID']
+    $connected = (-not [string]::IsNullOrEmpty($ssid)) -or ($state -eq '接続済み') -or ($state -eq 'connected')
+
+    if (-not $connected) {
+        $lines.Add((New-FrameLine -Text "[$name] $state" -Color '33'))
+        return $lines
+    }
+
+    if ([string]::IsNullOrEmpty($ssid)) {
+        $ssid = '(hidden)'
+    }
+    $lines.Add((New-FrameLine -Text "SSID   $ssid" -Color '1'))
+
+    $bssidParts = @()
+    if (-not [string]::IsNullOrEmpty($Interface['BSSID'])) {
+        $bssidParts += $Interface['BSSID']
+    }
+    if (-not [string]::IsNullOrEmpty($Interface['Band'])) {
+        $bssidParts += $Interface['Band']
+    }
+    if (-not [string]::IsNullOrEmpty($Interface['Channel'])) {
+        $bssidParts += "ch $($Interface['Channel'])"
+    }
+    if (-not [string]::IsNullOrEmpty($Interface['Radio'])) {
+        $bssidParts += $Interface['Radio']
+    }
+    if ($bssidParts.Count -gt 0) {
+        $lines.Add((New-FrameLine -Text "BSSID  $($bssidParts -join '  ')"))
+    }
+
+    $rateParts = @()
+    if (-not [string]::IsNullOrEmpty($Interface['RxRate']) -or -not [string]::IsNullOrEmpty($Interface['TxRate'])) {
+        $rateParts += "Rx $($Interface['RxRate']) / Tx $($Interface['TxRate']) Mbps"
+    }
+    $authParts = @()
+    if (-not [string]::IsNullOrEmpty($Interface['Auth'])) {
+        $authParts += $Interface['Auth']
+    }
+    if (-not [string]::IsNullOrEmpty($Interface['Cipher'])) {
+        $authParts += $Interface['Cipher']
+    }
+    if ($authParts.Count -gt 0) {
+        $rateParts += ($authParts -join ' / ')
+    }
+    if ($rateParts.Count -gt 0) {
+        $lines.Add((New-FrameLine -Text "Rate   $($rateParts -join '   ')"))
+    }
+
+    $signal = $null
+    if ($Interface['Signal'] -match '(\d+)') {
+        $signal = [int]$Matches[1]
+    }
+
+    if ($null -ne $signal) {
+        $historyKey = "$name|$ssid|$($Interface['BSSID'])"
+        if (-not $script:History.ContainsKey($historyKey)) {
+            $script:History[$historyKey] = New-Object System.Collections.Generic.List[int]
+        }
+        $history = $script:History[$historyKey]
+        $history.Add($signal)
+        while ($history.Count -gt 600) {
+            $history.RemoveAt(0)
+        }
+
+        $stats = $history | Measure-Object -Minimum -Maximum -Average
+        $barWidth = if ($Width -ge 60) { 20 } else { 10 }
+        $filled = [int][Math]::Round($barWidth * $signal / 100)
+        $bar = ('█' * $filled) + ('░' * ($barWidth - $filled))
+
+        if (-not [string]::IsNullOrEmpty($Interface['Rssi'])) {
+            $dbm = "$($Interface['Rssi']) dBm"
+        }
+        else {
+            # Microsoftの対応付け: 0% = -100 dBm, 100% = -50 dBm
+            $dbm = "~$([int][Math]::Round(-100 + $signal / 2)) dBm"
+        }
+
+        if ($Width -ge 60) {
+            $signalText = "Signal $bar $signal% ($dbm)  min $($stats.Minimum) max $($stats.Maximum) avg $([Math]::Round($stats.Average, 1))"
+        }
+        else {
+            $signalText = "Signal $bar $signal% ($dbm)  min$($stats.Minimum) max$($stats.Maximum)"
+        }
+        $lines.Add((New-FrameLine -Text $signalText -Color (Get-SignalColor -Signal $signal)))
+
+        $blocks = @('▁', '▂', '▃', '▄', '▅', '▆', '▇', '█')
+        $histWidth = [Math]::Max(10, $Width - 7)
+        $start = [Math]::Max(0, $history.Count - $histWidth)
+        $spark = ''
+        for ($i = $start; $i -lt $history.Count; $i++) {
+            $level = [int][Math]::Floor($history[$i] / 100 * 7.99)
+            $spark += $blocks[$level]
+        }
+        $lines.Add((New-FrameLine -Text "Hist   $spark" -Color '90'))
+    }
+
+    return $lines
+}
+
+function Get-Frame {
+    param(
+        [int]$Width
+    )
+
+    $wifiLines = Get-WifiLines
+    $timestamp = Get-Date -Format 'HH:mm:ss'
+    $frame = New-Object System.Collections.Generic.List[hashtable]
+
+    if ($Raw) {
+        $frame.Add((New-FrameLine -Text "Wi-Fi $timestamp  every ${Interval}s  [q] quit" -Color '36'))
+        foreach ($line in $wifiLines) {
+            $frame.Add((New-FrameLine -Text $line.TrimEnd()))
+        }
+        while ($frame.Count -gt 1 -and [string]::IsNullOrWhiteSpace($frame[$frame.Count - 1].Text)) {
+            $frame.RemoveAt($frame.Count - 1)
+        }
+        return $frame
+    }
+
+    $frame.Add((New-FrameLine -Text "Wi-Fi $timestamp  every ${Interval}s  [q] quit" -Color '36'))
+
+    $interfaces = ConvertFrom-NetshInterfaces -Lines $wifiLines
+    if ($interfaces.Count -eq 0) {
+        foreach ($line in $wifiLines) {
+            if (-not [string]::IsNullOrWhiteSpace($line)) {
+                $frame.Add((New-FrameLine -Text $line.Trim()))
+            }
+        }
+        if ($frame.Count -eq 1) {
+            $frame.Add((New-FrameLine -Text 'Wi-Fi interface not found' -Color '33'))
+        }
+        return $frame
+    }
+
+    $first = $true
+    foreach ($interface in $interfaces) {
+        if (-not $first) {
+            $frame.Add((New-FrameLine -Text ''))
+        }
+        $first = $false
+        foreach ($line in (Format-InterfaceBlock -Interface $interface -Width $Width)) {
+            $frame.Add($line)
+        }
+    }
+
+    return $frame
+}
+
+function Write-Frame {
+    param(
+        [System.Collections.Generic.List[hashtable]]$Frame,
+        [int]$Width
+    )
+
+    $rendered = New-Object System.Collections.Generic.List[string]
+    foreach ($line in $Frame) {
+        $padded = Format-LineForWidth -Text $line.Text -MaxWidth $Width
+        if ($script:UseAnsi -and -not [string]::IsNullOrEmpty($line.Color)) {
+            $rendered.Add("$($script:Esc)[$($line.Color)m$padded$($script:Esc)[0m")
+        }
+        else {
+            $rendered.Add($padded)
+        }
+    }
+
+    # 前回より行数が減った分は空白行で消す
+    for ($i = $Frame.Count; $i -lt $script:PreviousFrameLineCount; $i++) {
+        $rendered.Add(' ' * $Width)
+    }
+    $script:PreviousFrameLineCount = $Frame.Count
+
+    if ($script:UseAnsi) {
+        [Console]::Write("$($script:Esc)[H")
+    }
+    else {
+        try {
+            $Host.UI.RawUI.CursorPosition = New-Object System.Management.Automation.Host.Coordinates(0, 0)
+        }
+        catch {
+        }
+    }
+    [Console]::Write(($rendered -join [Environment]::NewLine))
+}
+
+function Test-QuitKey {
+    if ([Console]::IsInputRedirected) {
+        return $false
+    }
+    try {
+        while ([Console]::KeyAvailable) {
+            $key = [Console]::ReadKey($true)
+            if ($key.Key -eq 'Q' -or $key.Key -eq 'Escape') {
+                return $true
+            }
+            if ($key.Key -eq 'C' -and ($key.Modifiers -band [ConsoleModifiers]::Control)) {
+                return $true
+            }
+        }
+    }
+    catch {
+        return $false
+    }
+    return $false
+}
+
+if ($Once) {
+    $width = Get-ContentWidth
+    foreach ($line in (Get-Frame -Width $width)) {
+        Write-Host $line.Text
+    }
+    exit
+}
+
+$script:UseAnsi = Enable-Ansi
+$previousTreatControlC = $false
+try {
+    if (-not [Console]::IsInputRedirected) {
+        $previousTreatControlC = [Console]::TreatControlCAsInput
+        [Console]::TreatControlCAsInput = $true
+    }
+}
+catch {
+}
+
+try {
+    if ($script:UseAnsi) {
+        [Console]::Write("$($script:Esc)[2J$($script:Esc)[H$($script:Esc)[?25l")
+    }
+    else {
+        Clear-Host
+    }
+
+    while ($true) {
+        $width = Get-ContentWidth
+        Write-Frame -Frame (Get-Frame -Width $width) -Width $width
+
+        $deadline = (Get-Date).AddSeconds($Interval)
+        $quit = $false
+        while ((Get-Date) -lt $deadline) {
+            if (Test-QuitKey) {
+                $quit = $true
+                break
+            }
+            Start-Sleep -Milliseconds 50
+        }
+        if ($quit) {
+            break
+        }
+    }
+}
+finally {
+    if ($script:UseAnsi) {
+        [Console]::Write("$($script:Esc)[?25h")
+    }
+    try {
+        if (-not [Console]::IsInputRedirected) {
+            [Console]::TreatControlCAsInput = $previousTreatControlC
+        }
+    }
+    catch {
+    }
+    Write-Host ''
 }
